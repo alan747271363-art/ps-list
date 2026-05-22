@@ -116,6 +116,124 @@ const parseIntegerOrUndefined = fieldValue => {
 	return Number.isNaN(parsedValue) ? undefined : parsedValue;
 };
 
+const getProcessArgumentsFromProcessFile = processId => {
+	if (process.platform !== 'linux' || !processId) {
+		return;
+	}
+
+	try {
+		const commandLine = fs.readFileSync(`/proc/${processId}/cmdline`, 'utf8');
+		const parts = commandLine.split('\0').filter(Boolean);
+
+		if (parts.length > 0) {
+			return parts.slice(1);
+		}
+	} catch {
+		// Continue with the ps output fallback below.
+	}
+};
+
+const splitCommandArguments = commandLine => {
+	const tokens = [];
+	let currentToken = '';
+	let inSingleQuotes = false;
+	let inDoubleQuotes = false;
+	let isEscaping = false;
+
+	for (const character of commandLine) {
+		if (isEscaping) {
+			currentToken += character;
+			isEscaping = false;
+			continue;
+		}
+
+		if (character === '\\' && inDoubleQuotes) {
+			isEscaping = true;
+			continue;
+		}
+
+		if (inSingleQuotes) {
+			if (character === '\'') {
+				inSingleQuotes = false;
+				continue;
+			}
+
+			currentToken += character;
+			continue;
+		}
+
+		if (inDoubleQuotes) {
+			if (character === '"') {
+				inDoubleQuotes = false;
+				continue;
+			}
+
+			currentToken += character;
+			continue;
+		}
+
+		if (character === '\'') {
+			inSingleQuotes = true;
+			continue;
+		}
+
+		if (character === '"') {
+			inDoubleQuotes = true;
+			continue;
+		}
+
+		if (/\s/.test(character)) {
+			if (currentToken) {
+				tokens.push(currentToken);
+				currentToken = '';
+			}
+
+			continue;
+		}
+
+		currentToken += character;
+	}
+
+	if (currentToken) {
+		tokens.push(currentToken);
+	}
+
+	return tokens;
+};
+
+const parseCommandLineArguments = (processId, command, resolvedExecutablePath, commandName) => {
+	const processArguments = getProcessArgumentsFromProcessFile(processId);
+	if (processArguments) {
+		return processArguments;
+	}
+
+	const tokens = splitCommandArguments(command);
+	if (tokens.length === 0) {
+		return [];
+	}
+
+	const [commandToken, ...commandArguments] = tokens;
+	if (!commandToken) {
+		return [];
+	}
+
+	if (commandToken === commandName) {
+		return commandArguments;
+	}
+
+	if (resolvedExecutablePath) {
+		if (commandToken === resolvedExecutablePath) {
+			return commandArguments;
+		}
+
+		if (path.basename(commandToken) === path.basename(resolvedExecutablePath)) {
+			return commandArguments;
+		}
+	}
+
+	return [];
+};
+
 // Unified field parser
 const parseProcessFields = ({processId, parentProcessId, userId, cpuUsage, memoryUsage, commandName, startTimeString, command}) => {
 	// Parse numeric fields with proper defaults
@@ -131,6 +249,8 @@ const parseProcessFields = ({processId, parentProcessId, userId, cpuUsage, memor
 	// Derive process name: prefer basename of path, fallback to command name
 	const derivedProcessName = resolvedExecutablePath ? path.basename(resolvedExecutablePath) : (commandName || '');
 
+	const arguments_ = parseCommandLineArguments(parsedProcessId, command, resolvedExecutablePath, commandName);
+
 	return {
 		pid: parsedProcessId,
 		ppid: parsedParentProcessId,
@@ -139,6 +259,7 @@ const parseProcessFields = ({processId, parentProcessId, userId, cpuUsage, memor
 		memory: parsedMemoryUsagePercentage,
 		name: derivedProcessName,
 		path: resolvedExecutablePath,
+		args: arguments_,
 		startTime: makeStartTime(startTimeString),
 		cmd: command || '',
 	};
